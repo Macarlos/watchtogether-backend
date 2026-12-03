@@ -859,7 +859,7 @@ def root():
     # A simple way to verify a Render deploy actually went through — visit
     # this URL directly and check the version matches what was just pushed.
     # Same purpose as index.html's footer version tag, just for the backend.
-    return {"status": "ok", "service": "Watch2Night API", "version": "b1.13"}
+    return {"status": "ok", "service": "Watch2Night API", "version": "b1.14"}
 
 
 @app.post("/api/ping")
@@ -1053,11 +1053,27 @@ def _platform_allowed_in_region(service_id, region):
 # guessing at any of its fields ourselves; if it's genuinely not in MOTN's
 # data for that region, this safely does nothing.
 PINNED_PLATFORMS_BY_REGION = {
-    "PL": {"skyshowtime"},  # genuinely major in Poland (launched Feb 2024, positioned alongside Netflix/Disney+/HBO Max in real market comparisons); confirmed present in MOTN's own data for every other Central/Eastern European + Nordic market checked (Bulgaria, Croatia, Czech Republic, Denmark, Finland all have it) — extremely likely present for Poland too, just outside the raw top-8 cutoff
-    "BR": {"plutotv"},  # confirmed in MOTN's full Brazil service list, just outside the top-8 cutoff
-    "FR": {"plutotv"},  # confirmed in MOTN's full France service list, just outside the top-8 cutoff
-    "DE": {"rtl"},  # RTL+ is confirmed present in MOTN's data for Austria, and Germany is RTL's actual home/primary market (headquartered there) — strong indirect confidence even without directly confirming Germany's own MOTN entry
-    "GB": {"all4"},  # Channel 4 — directly confirmed as a real MOTN service (id: all4), one of the UK's core terrestrial broadcasters, missing from the current top-8 despite being arguably more mainstream than Paramount+ to a general UK audience
+    # Dec 2, 2026: Movie of the Night announced 18 new services by email
+    # (Kanopy, Shudder, Acorn TV, Globoplay, Channel 5, Viaplay, Canal+, Joyn,
+    # Binge, Neon, ARTE, MagentaTV, ZDF, Movistar Plus, TV 2 Play, Player,
+    # Polsat Box Go, OSN+). The locally major ones in OUR 20 regions are pinned
+    # below. Same safety as before: a pin only uses MOTN's own entry for that
+    # country, so an id MOTN doesn't list there simply does nothing.
+    # Not pinned on purpose: Kanopy (library service), Shudder / Acorn TV
+    # (niche) — they still appear if MOTN ranks them in a country's top 8.
+    # Viaplay and TV 2 Play are Nordic-only, outside our regions.
+    "PL": {"skyshowtime", "canalplus", "playerpl", "polsatboxgo"},
+    "BR": {"plutotv", "globoplay"},
+    "PT": {"globoplay"},
+    "FR": {"plutotv", "canalplus", "arte"},
+    "DE": {"rtl", "joyn", "zdf", "arte", "magentatv"},
+    "AT": {"joyn", "canalplus"},
+    "CH": {"joyn", "canalplus"},
+    "ES": {"movistarplus"},
+    "GB": {"all4", "channel5"},
+    "AU": {"binge"},
+    "NZ": {"neon"},
+    "AE": {"osnplus"},
     # Full deep-dive audit done Sept 3, 2026, across every supported region
     # (not just the ones a tester happened to flag first) — for fairness,
     # since the earlier round only covered regions someone had already
@@ -1072,6 +1088,8 @@ PINNED_PLATFORMS_BY_REGION = {
     #     whole mechanism exists to avoid
     #   - MX (Vix) and ES (Movistar+): investigated earlier, still
     #     unconfirmed
+    #   (Update Dec 2026: Binge and Movistar Plus are now officially
+    #    supported by MOTN and pinned above.)
 }
 
 @app.get("/api/platforms")
