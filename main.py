@@ -865,7 +865,7 @@ def root():
     # A simple way to verify a Render deploy actually went through — visit
     # this URL directly and check the version matches what was just pushed.
     # Same purpose as index.html's footer version tag, just for the backend.
-    return {"status": "ok", "service": "Watch2Night API", "version": "b1.16"}
+    return {"status": "ok", "service": "Watch2Night API", "version": "b1.17"}
 
 
 @app.post("/api/ping")
@@ -1245,12 +1245,87 @@ async def get_platforms(region: str = "US"):
             "id": s.get("id"),
             "label": s.get("name"),
             "logo_url": images.get("darkThemeImage") or images.get("whiteImage"),
+            "has_top10": s.get("id") in TOP10_SERVICES,
         })
 
     response = {"platforms": platforms}
     # Long TTL — a country's set of top streaming services barely ever
     # changes, so this can be cached for a very long time.
     cache_set(cache_key, response, ttl_seconds=86400)
+    return response
+
+
+# Services that publish an official Top 10 list available through MOTN's
+# /shows/top endpoint (MOTN email, Dec 2 2026). For any other service MOTN
+# returns an empty list, so the app only offers Top 10 for these.
+TOP10_SERVICES = {
+    "apple", "binge", "canalplus", "crave", "crunchyroll", "disney", "globoplay",
+    "hbo", "hulu", "joyn", "magentatv", "movistarplus", "netflix", "osnplus",
+    "paramount", "playerpl", "prime", "shudder", "starz", "tv2playno", "viaplay", "wow",
+}
+TOP10_TTL_SECONDS = 6 * 3600        # the services update these lists about daily
+TOP10_EMPTY_TTL_SECONDS = 3600
+
+
+@app.get("/api/top-shows")
+async def top_shows(
+    service: str = Query(..., description="One service id, e.g. netflix"),
+    region: str = Query("US", description="ISO country code"),
+    content_type: str = Query("all", description="'movie', 'tv_series' or 'all'"),
+    language: str = Query("en", description="UI language"),
+):
+    """The service's OFFICIAL Top 10 for a country (decided by the service
+    itself, not by us), via MOTN GET /shows/top. Results keep the official
+    order and carry a "rank" (1 = top). Same result shape as /api/discover,
+    so the app can show them as a normal deck. Also used by the weekly
+    static SEO pages generator."""
+    if not MOTN_API_KEY:
+        raise HTTPException(status_code=500, detail="MOTN_API_KEY is not configured on the server.")
+    service = (service or "").strip().lower()
+    if service not in TOP10_SERVICES:
+        raise HTTPException(status_code=400, detail="This service does not publish an official Top 10.")
+    region = region.upper() if region.upper() in SUPPORTED_REGIONS else DEFAULT_REGION
+    motn_language = language if language in MOTN_NATIVE_LANGUAGES else "en"
+    show_type = {"movie": "movie", "tv_series": "series"}.get(content_type)   # None = both
+    _stats["region_counts"][region] += 1
+
+    cache_key = ("top_shows", service, region, show_type, motn_language)
+    cached = cache_get(cache_key)
+    if cached is not None:
+        _stats["cache_hits"] += 1
+        return cached
+
+    params = {"country": region.lower(), "service": service, "output_language": motn_language}
+    if show_type:
+        params["show_type"] = show_type
+    data = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                r = await client.get(f"{MOTN_BASE}/shows/top", params=params, headers={"X-API-Key": MOTN_API_KEY})
+            record_motn_call()
+            if r.status_code == 200:
+                data = r.json()
+                break
+            logger.warning("top-shows: MOTN %s for %s/%s", r.status_code, region, service)
+            if r.status_code < 500:
+                break
+        except Exception as e:
+            logger.warning("top-shows: request failed for %s/%s — %s: %s", region, service, type(e).__name__, e)
+        await asyncio.sleep(0.8)
+    if data is None:
+        raise HTTPException(status_code=502, detail="Could not load the Top 10 right now.")
+
+    shows = data if isinstance(data, list) else (data.get("shows") or [])
+    results = []
+    for rank, show in enumerate(shows[:10], start=1):
+        item = build_result_from_motn_show(slim_motn_show(show))
+        if item:
+            item["rank"] = rank
+            results.append(item)
+    response = {"service": service, "region": region, "results": results, "count": len(results),
+                "updated": datetime.datetime.utcnow().strftime("%Y-%m-%d")}
+    cache_set(cache_key, response, ttl_seconds=TOP10_TTL_SECONDS if results else TOP10_EMPTY_TTL_SECONDS)
     return response
 
 
