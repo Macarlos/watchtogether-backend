@@ -21,6 +21,8 @@ import time
 import itertools
 import logging
 import threading
+import gzip
+import ipaddress
 from urllib.parse import quote_plus
 from collections import defaultdict
 import httpx
@@ -28,6 +30,10 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+try:
+    import maxminddb   # local IP -> country database (add "maxminddb" to requirements.txt)
+except ImportError:     # keeps the server running if the package isn't installed yet
+    maxminddb = None
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("watch2night")
@@ -859,7 +865,7 @@ def root():
     # A simple way to verify a Render deploy actually went through — visit
     # this URL directly and check the version matches what was just pushed.
     # Same purpose as index.html's footer version tag, just for the backend.
-    return {"status": "ok", "service": "Watch2Night API", "version": "b1.14"}
+    return {"status": "ok", "service": "Watch2Night API", "version": "b1.16"}
 
 
 @app.post("/api/ping")
@@ -905,6 +911,122 @@ async def ping(request: Request):
     return {"ok": True}
 
 
+# ── Local IP -> country database (DB-IP "IP to Country Lite", CC BY 4.0) ──
+# freeipapi.com (free tier: 60 lookups/min for ALL our visitors together) was
+# timing out and returning 520 errors, which sent visitors to US/English.
+# Now the country comes from a free ~8 MB database kept on this server: no
+# third-party call, no rate limit, nothing to go down. freeipapi stays only
+# as a fallback while the database isn't loaded yet (first seconds after a
+# deploy, or if the download fails). Licence requires a visible credit link:
+# "IP Geolocation by DB-IP" (in index.html footer + legal.html).
+GEO_DB_PATH = os.environ.get("GEO_DB_PATH", "/tmp/dbip-country.mmdb")
+GEO_DB_MAX_AGE_SECONDS = 7 * 86400          # re-download at most weekly; DB-IP updates monthly
+_geo_reader = None
+
+
+def _geo_db_candidate_urls():
+    today = datetime.date.today()
+    prev = (today.replace(day=1) - datetime.timedelta(days=1))
+    urls = []
+    for d in (today, prev):  # this month's file may not be published yet on the 1st
+        urls.append(f"https://download.db-ip.com/free/dbip-country-lite-{d.year}-{d.month:02d}.mmdb.gz")
+    # Mirror of the same DB-IP data (npm package "@ip-location-db/dbip-country-mmdb")
+    urls.append("https://cdn.jsdelivr.net/npm/@ip-location-db/dbip-country-mmdb/dbip-country.mmdb")
+    return urls
+
+
+def _geo_db_open(path):
+    global _geo_reader
+    reader = maxminddb.open_database(path)
+    old, _geo_reader = _geo_reader, reader
+    if old is not None:
+        try:
+            old.close()
+        except Exception:
+            pass
+
+
+async def _geo_db_refresh(force=False):
+    """Loads the country DB from disk if fresh enough, otherwise downloads it."""
+    if maxminddb is None:
+        logger.warning("geo-db: python package 'maxminddb' not installed — using freeipapi fallback only")
+        return
+    try:
+        if not force and os.path.exists(GEO_DB_PATH) and time.time() - os.path.getmtime(GEO_DB_PATH) < GEO_DB_MAX_AGE_SECONDS:
+            if _geo_reader is None:
+                _geo_db_open(GEO_DB_PATH)
+                logger.info("geo-db: loaded from disk %s", GEO_DB_PATH)
+            return
+    except Exception as e:
+        logger.warning("geo-db: could not open cached file — %s: %s", type(e).__name__, e)
+    for url in _geo_db_candidate_urls():
+        try:
+            async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+                r = await client.get(url)
+            if r.status_code != 200 or len(r.content) < 1_000_000:
+                logger.info("geo-db: %s -> HTTP %s, trying next source", url, r.status_code)
+                continue
+            data = gzip.decompress(r.content) if url.endswith(".gz") else r.content
+            tmp = GEO_DB_PATH + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, GEO_DB_PATH)
+            _geo_db_open(GEO_DB_PATH)
+            logger.info("geo-db: downloaded %s (%.1f MB)", url, len(data) / 1048576)
+            return
+        except Exception as e:
+            logger.warning("geo-db: download failed from %s — %s: %s", url, type(e).__name__, e)
+    logger.warning("geo-db: all sources failed — using freeipapi fallback until the next attempt")
+
+
+async def _geo_db_loop():
+    while True:
+        await _geo_db_refresh()
+        await asyncio.sleep(6 * 3600 if _geo_reader is None else 24 * 3600)
+
+
+@app.on_event("startup")
+async def _start_geo_db():
+    asyncio.create_task(_geo_db_loop())
+
+
+def geo_country_local(ip):
+    """Two-letter country code from the local DB, or None (DB not loaded,
+    private/invalid IP, or no data). Handles both the DB-IP official layout
+    {"country": {"iso_code": ..}} and the mirror's {"country_code": ..}."""
+    if _geo_reader is None or not ip:
+        return None
+    try:
+        ipaddress.ip_address(ip)
+        rec = _geo_reader.get(ip)
+    except Exception:
+        return None
+    if not isinstance(rec, dict):
+        return None
+    code = rec.get("country_code")
+    if not code and isinstance(rec.get("country"), dict):
+        code = rec["country"].get("iso_code")
+    return (code or "").upper() or None
+
+
+async def lookup_country(client_ip):
+    """Country for an IP: local DB first, freeipapi only as a fallback.
+    Returns (code_or_None, source)."""
+    code = geo_country_local(client_ip)
+    if code:
+        return code, "local-db"
+    try:
+        async with httpx.AsyncClient(timeout=3, follow_redirects=True) as client:
+            r = await client.get(f"https://free.freeipapi.com/api/v1/json/{client_ip}")
+        if r.status_code == 200:
+            code = (r.json().get("countryCode") or "").upper()
+            return (code or None), "freeipapi"
+        logger.warning("geo: freeipapi non-200 for ip=%s — status=%s", client_ip, r.status_code)
+    except Exception as e:
+        logger.warning("geo: freeipapi request failed for ip=%s — %s: %s", client_ip, type(e).__name__, e)
+    return None, "failed"
+
+
 async def _ping_country(request: Request):
     """Two-letter country of the caller, for the device stats only. Reuses the
     per-IP geo cache that /api/detect-region fills, and otherwise makes the
@@ -921,17 +1043,11 @@ async def _ping_country(request: Request):
     cached = cache_get(cache_key)
     if cached is not None:
         return cached.get("detected_country")
-    try:
-        async with httpx.AsyncClient(timeout=3, follow_redirects=True) as client:
-            r = await client.get(f"https://free.freeipapi.com/api/json/{client_ip}")
-        if r.status_code == 200:
-            code = (r.json().get("countryCode") or "").upper()
-            region = code if code in SUPPORTED_REGIONS else DEFAULT_REGION
-            cache_set(cache_key, {"region": region, "detected_country": code or None}, ttl_seconds=900)
-            return code or None
-    except Exception:
-        pass
-    return None
+    code, _source = await lookup_country(client_ip)
+    if code:
+        region = code if code in SUPPORTED_REGIONS else DEFAULT_REGION
+        cache_set(cache_key, {"region": region, "detected_country": code}, ttl_seconds=GEO_CACHE_SECONDS)
+    return code
 
 
 @app.on_event("shutdown")
@@ -966,6 +1082,14 @@ REGION_TO_LANGUAGE = {
     "AT": "de", "CH": "de",
 }
 
+# freeipapi's free tier allows only 10 requests / 10 s and 60 / minute, and ALL
+# our visitors' lookups come from one address (this server). Over that limit
+# every lookup fails and visitors land on US/English. So: call the current
+# v1 URL directly (the old /api/json/ URL answered with a redirect, i.e. two
+# requests per lookup), and remember a visitor's country for 2 hours instead
+# of 15 minutes. The page also falls back to the browser's language now.
+GEO_CACHE_SECONDS = 7200
+
 @app.get("/api/detect-region")
 async def detect_region(request: Request):
     """Best-effort IP -> country -> supported region lookup, purely to avoid
@@ -986,44 +1110,15 @@ async def detect_region(request: Request):
     if cached is not None:
         return cached
 
-    try:
-        async with httpx.AsyncClient(timeout=3, follow_redirects=True) as client:
-            r = await client.get(f"https://free.freeipapi.com/api/json/{client_ip}")
-        if r.status_code == 200:
-            data = r.json()
-            country_code = (data.get("countryCode") or "").upper()
-            region = country_code if country_code in SUPPORTED_REGIONS else DEFAULT_REGION
-            result = {"region": region, "detected_country": country_code or None}
-            # Cache per IP for a while — this is a decorative feature, not
-            # something that needs to be re-checked on every single request.
-            # Kept relatively short (15 min, not the original 1 hour): free
-            # IP geolocation is occasionally wrong for mobile/CGNAT carrier
-            # IPs specifically, and a wrong result used to stick around for
-            # a full hour once cached — meaning a real visitor with a
-            # mis-geolocated IP had no way to self-correct except waiting
-            # out the cache or getting a new IP (e.g. via a phone restart).
-            # 15 minutes is still comfortably under freeipapi's free rate
-            # limit while cutting how long anyone stays stuck wrong.
-            cache_set(cache_key, result, ttl_seconds=900)
-            return result
-        else:
-            # Previously silent — a non-200 here (e.g. 429 rate-limited, 403
-            # blocked) fell straight through to the US/English default with
-            # no trace of why. Logging it so a systemic failure (like every
-            # visitor landing on English right now) is actually diagnosable
-            # from Render's logs instead of invisible.
-            logger.warning(
-                "detect-region: freeipapi non-200 for ip=%s — status=%s body=%s",
-                client_ip, r.status_code, r.text[:200],
-            )
-    except Exception as e:
-        # Also previously silent (bare `except Exception: pass`) — same
-        # reasoning, this is the other blind spot.
-        logger.warning(
-            "detect-region: freeipapi request failed for ip=%s — %s: %s",
-            client_ip, type(e).__name__, e,
-        )
-
+    # Local DB first (no third-party call), freeipapi only as a fallback —
+    # see lookup_country(). Failures are NOT cached, so the next page load
+    # tries again; the page itself falls back to the browser's language.
+    country_code, source = await lookup_country(client_ip)
+    if country_code:
+        region = country_code if country_code in SUPPORTED_REGIONS else DEFAULT_REGION
+        result = {"region": region, "detected_country": country_code}
+        cache_set(cache_key, result, ttl_seconds=GEO_CACHE_SECONDS)
+        return result
     return {"region": DEFAULT_REGION, "detected_country": None}
 
 
@@ -1219,7 +1314,8 @@ async def admin_all_platforms(
 
 
 @app.get("/api/debug-discover")
-def debug_discover(stats_only: bool = Query(False, description="If true, skip the live Watchmode diagnostic calls and just return usage stats")):
+def debug_discover(stats_only: bool = Query(False, description="If true, skip the live Watchmode diagnostic calls and just return usage stats"),
+                   key: str = Query("", description="Must match the ADMIN_KEY environment variable")):
     """
     TEMPORARY diagnostic endpoint — runs three isolated Watchmode calls
     server-side (using the already-configured key) so we can see which
@@ -1230,6 +1326,10 @@ def debug_discover(stats_only: bool = Query(False, description="If true, skip th
     "current_stats" in the response) — pass ?stats_only=true to check
     those without triggering the (credit-costing) diagnostic test calls.
     """
+    # Was open to anyone: each visit made ~13 calls to the old Watchmode API
+    # (spending its credits) and wrote that API key into the server logs.
+    if not ADMIN_KEY or key != ADMIN_KEY:
+        raise HTTPException(status_code=403, detail="Invalid or missing key.")
     if stats_only:
         return {"current_stats": _stats, "usage": usage_info()}
 
