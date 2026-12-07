@@ -316,7 +316,15 @@ _stats = {
 MOTN_MONTHLY_QUOTA = int(os.environ.get("MOTN_MONTHLY_QUOTA", "100000"))  # set to your actual plan size
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "")  # required to view /api/admin/usage — set this in Render's env vars
 BILLING_CYCLE_DAY = int(os.environ.get("BILLING_CYCLE_DAY", "10"))  # day of month your MOTN subscription renews — confirmed from receipt, update if you ever change plans
-USAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "motn_usage.json")
+# Where the statistics files live. On Render the app folder is wiped on every
+# deploy and restart, so set STATS_DIR to the mount path of a persistent disk
+# (e.g. /var/data). Without it, the files stay next to main.py as before.
+STATS_DIR = os.environ.get("STATS_DIR") or os.path.dirname(os.path.abspath(__file__))
+try:
+    os.makedirs(STATS_DIR, exist_ok=True)
+except Exception:
+    pass
+USAGE_FILE = os.path.join(STATS_DIR, "motn_usage.json")
 
 def _billing_period_start(d):
     """Given a date, returns the date the current MOTN billing cycle started
@@ -393,7 +401,7 @@ def record_visit():
 # answer. Counts only — no cookie, no identifier, nothing per-visitor.
 # Same persistence caveat as USAGE_FILE: lives on the instance disk, so a
 # fresh deploy from a new image can reset it.
-OPENS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "opens_by_day.json")
+OPENS_FILE = os.path.join(STATS_DIR, "opens_by_day.json")
 OPENS_PLATFORMS = ("app", "web", "unknown")
 OPENS_KEEP_DAYS = 60
 _opens_lock = threading.Lock()
@@ -530,7 +538,7 @@ def country_name(code):
 # with every new device. Same persistence caveat as the other JSON files: on
 # Render's regular disk a fresh deploy wipes it. Set DEVICES_FILE to a path on
 # a persistent disk to keep history across deploys.
-DEVICES_FILE = os.environ.get("DEVICES_FILE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "devices.json")
+DEVICES_FILE = os.environ.get("DEVICES_FILE") or os.path.join(STATS_DIR, "devices.json")
 DEVICE_SALT = os.environ.get("DEVICE_SALT") or ADMIN_KEY or "w2n-device-salt"
 DEVICES_KEEP_DAYS = 60       # per-device day history kept
 DEVICES_FLUSH_SECONDS = 30
@@ -865,7 +873,89 @@ def root():
     # A simple way to verify a Render deploy actually went through — visit
     # this URL directly and check the version matches what was just pushed.
     # Same purpose as index.html's footer version tag, just for the backend.
-    return {"status": "ok", "service": "Watch2Night API", "version": "b1.17"}
+    return {"status": "ok", "service": "Watch2Night API", "version": "b1.18"}
+
+
+# Search-engine crawlers, the AdSense reviewer and test tools run the page's
+# JavaScript like a browser, with empty storage each time, so every visit of
+# theirs looked like a brand-new user. Their pings are now ignored.
+BOT_UA_RE = re.compile(
+    r"bot\b|bot/|crawl|spider|slurp|googlebot|google-inspectiontool|mediapartners-google|adsbot|"
+    r"bingbot|bingpreview|yandex|baidu|duckduck|facebookexternalhit|headlesschrome|lighthouse|"
+    r"pagespeed|gtmetrix|python-requests|curl/|wget|phantomjs|selenium|playwright|puppeteer",
+    re.IGNORECASE)
+
+
+def is_bot_request(request: Request) -> bool:
+    ua = request.headers.get("user-agent") or ""
+    return (not ua) or bool(BOT_UA_RE.search(ua))
+
+
+# Robot visits are not counted as users, but kept in their own small report
+# (admin view → "robots"), per day and per robot, last 30 days.
+BOTS_FILE = os.path.join(STATS_DIR, "bots_by_day.json")
+_bots_lock = threading.Lock()
+BOT_NAMES = [
+    ("Google Search", re.compile(r"googlebot|google-inspectiontool", re.I)),
+    ("Google AdSense", re.compile(r"mediapartners-google", re.I)),
+    ("Google Ads", re.compile(r"adsbot", re.I)),
+    ("Bing", re.compile(r"bingbot|bingpreview", re.I)),
+    ("Yandex", re.compile(r"yandex", re.I)),
+    ("Baidu", re.compile(r"baidu", re.I)),
+    ("DuckDuckGo", re.compile(r"duckduck", re.I)),
+    ("Facebook preview", re.compile(r"facebookexternalhit", re.I)),
+    ("Speed tests", re.compile(r"lighthouse|pagespeed|gtmetrix", re.I)),
+    ("Headless / automated browser", re.compile(r"headlesschrome|selenium|playwright|puppeteer|phantomjs", re.I)),
+]
+
+
+def bot_name(ua: str) -> str:
+    if not ua:
+        return "No user agent"
+    for name, rx in BOT_NAMES:
+        if rx.search(ua):
+            return name
+    return "Other robot"
+
+
+def record_bot(name: str):
+    today = datetime.date.today().isoformat()
+    with _bots_lock:
+        try:
+            with open(BOTS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        day = data.setdefault(today, {})
+        day[name] = day.get(name, 0) + 1
+        for d in sorted(data)[:-30]:
+            del data[d]
+        try:
+            tmp = BOTS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, BOTS_FILE)
+        except Exception:
+            pass
+
+
+def bots_report(days=14):
+    with _bots_lock:
+        try:
+            with open(BOTS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    today = datetime.date.today()
+    rows, totals = [], {}
+    for i in range(days):
+        d = (today - datetime.timedelta(days=i)).isoformat()
+        counts = data.get(d, {})
+        for k, v in counts.items():
+            totals[k] = totals.get(k, 0) + v
+        rows.append({"date": d, "total": sum(counts.values()), "by_robot": dict(sorted(counts.items(), key=lambda kv: -kv[1]))})
+    return {"note": "Robot visits (search engines, AdSense reviewer, test tools). Not counted as users.",
+            "totals_in_window": dict(sorted(totals.items(), key=lambda kv: -kv[1])), "days": rows}
 
 
 @app.post("/api/ping")
@@ -879,6 +969,19 @@ async def ping(request: Request):
     addition to the in-memory _stats counter — the in-memory one resets on
     every redeploy, which made "today" numbers unreliable whenever the
     backend hadn't redeployed recently."""
+    # Robots: from the User-Agent, or flagged by the page itself ({"bot": true}).
+    flagged = False
+    try:
+        raw_peek = await request.body()
+        flagged = bool(raw_peek) and json.loads(raw_peek).get("bot") is True
+    except Exception:
+        pass
+    if flagged or is_bot_request(request):
+        try:
+            record_bot(bot_name(request.headers.get("user-agent") or ""))
+        except Exception:
+            pass
+        return {"ok": True, "counted": False}
     _stats["total_page_loads"] += 1
     record_visit()
     # Optional body {"platform": "app" | "web"} — sent by the frontend so opens
@@ -1344,7 +1447,7 @@ def admin_usage(key: str = Query("", description="Must match the ADMIN_KEY envir
     """
     if not ADMIN_KEY or key != ADMIN_KEY:
         raise HTTPException(status_code=403, detail="Invalid or missing key.")
-    return {**usage_info(), "opens_by_platform": opens_report(14), "devices": devices_report(14), "wallpaper_cache": wallpaper_cache_status()}
+    return {**usage_info(), "opens_by_platform": opens_report(14), "devices": devices_report(14), "robots": bots_report(14), "wallpaper_cache": wallpaper_cache_status()}
 
 
 @app.get("/api/admin/all-platforms")
