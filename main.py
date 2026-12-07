@@ -873,7 +873,7 @@ def root():
     # A simple way to verify a Render deploy actually went through — visit
     # this URL directly and check the version matches what was just pushed.
     # Same purpose as index.html's footer version tag, just for the backend.
-    return {"status": "ok", "service": "Watch2Night API", "version": "b1.18"}
+    return {"status": "ok", "service": "Watch2Night API", "version": "b1.19"}
 
 
 # Search-engine crawlers, the AdSense reviewer and test tools run the page's
@@ -907,6 +907,65 @@ BOT_NAMES = [
     ("Speed tests", re.compile(r"lighthouse|pagespeed|gtmetrix", re.I)),
     ("Headless / automated browser", re.compile(r"headlesschrome|selenium|playwright|puppeteer|phantomjs", re.I)),
 ]
+
+
+# Where visitors come from: "Country: source - visits" per day (admin view →
+# "sources"). The page sends only the previous site's name (e.g. google.com),
+# "direct", "app" or a utm_source — never a full address. 30 days are kept.
+SOURCES_FILE = os.path.join(STATS_DIR, "sources_by_day.json")
+_sources_lock = threading.Lock()
+SOURCE_RE = re.compile(r"[a-z0-9][a-z0-9.\-_: ]{0,59}")
+
+
+def clean_source(raw) -> str:
+    if not isinstance(raw, str):
+        return "unknown"
+    s = raw.strip().lower()
+    if s.startswith("www."):
+        s = s[4:]
+    return s if SOURCE_RE.fullmatch(s) else "unknown"
+
+
+def record_source(country: str, source: str):
+    today = datetime.date.today().isoformat()
+    key = f"{country}: {source}"
+    with _sources_lock:
+        try:
+            with open(SOURCES_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        day = data.setdefault(today, {})
+        day[key] = day.get(key, 0) + 1
+        for d in sorted(data)[:-30]:
+            del data[d]
+        try:
+            tmp = SOURCES_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, SOURCES_FILE)
+        except Exception:
+            pass
+
+
+def sources_report(days=14):
+    with _sources_lock:
+        try:
+            with open(SOURCES_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    today = datetime.date.today()
+    out_days, totals = [], {}
+    for i in range(days):
+        d = (today - datetime.timedelta(days=i)).isoformat()
+        counts = data.get(d, {})
+        for k, v in counts.items():
+            totals[k] = totals.get(k, 0) + v
+        out_days.append({"date": d, "visits": [f"{k} - {v}" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]})
+    return {"note": "Real visits only (robots excluded). Format: Country: source - visits. 'direct' = typed address, bookmark or a link from an app that hides it.",
+            "totals_in_window": [f"{k} - {v}" for k, v in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))],
+            "days": out_days}
 
 
 def bot_name(ua: str) -> str:
@@ -1003,6 +1062,17 @@ async def ping(request: Request):
     except (ValueError, UnicodeDecodeError):
         pass
     record_open(platform)
+    try:
+        source = clean_source(payload.get("src")) if isinstance(payload, dict) else "unknown"
+    except NameError:
+        source = "unknown"
+    if source == "unknown" and platform == "app":
+        source = "app"
+    try:
+        code = await _ping_country(request)
+        record_source(country_name(code) if code else "Unknown", source)
+    except Exception:
+        pass
     if device_id:
         try:
             country = None
@@ -1447,7 +1517,7 @@ def admin_usage(key: str = Query("", description="Must match the ADMIN_KEY envir
     """
     if not ADMIN_KEY or key != ADMIN_KEY:
         raise HTTPException(status_code=403, detail="Invalid or missing key.")
-    return {**usage_info(), "opens_by_platform": opens_report(14), "devices": devices_report(14), "robots": bots_report(14), "wallpaper_cache": wallpaper_cache_status()}
+    return {**usage_info(), "opens_by_platform": opens_report(14), "devices": devices_report(14), "robots": bots_report(14), "sources": sources_report(14), "wallpaper_cache": wallpaper_cache_status()}
 
 
 @app.get("/api/admin/all-platforms")
