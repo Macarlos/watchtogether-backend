@@ -873,7 +873,7 @@ def root():
     # A simple way to verify a Render deploy actually went through — visit
     # this URL directly and check the version matches what was just pushed.
     # Same purpose as index.html's footer version tag, just for the backend.
-    return {"status": "ok", "service": "Watch2Night API", "version": "b1.19"}
+    return {"status": "ok", "service": "Watch2Night API", "version": "b1.20"}
 
 
 # Search-engine crawlers, the AdSense reviewer and test tools run the page's
@@ -1330,17 +1330,30 @@ PINNED_PLATFORMS_BY_REGION = {
     # Not pinned on purpose: Kanopy (library service), Shudder / Acorn TV
     # (niche) — they still appear if MOTN ranks them in a country's top 8.
     # Viaplay and TV 2 Play are Nordic-only, outside our regions.
-    "PL": {"skyshowtime", "canalplus", "playerpl", "polsatboxgo"},
+    # Dec 7, 2026: MOTN announced 50 more services (email). Pinned below are
+    # only the big local players in OUR regions: public and commercial
+    # broadcasters (TVP VOD, ARD, france.tv, TF1+, M6+, RTVE Play,
+    # Atresplayer, CBC Gem, ICI TOU.TV, ABC iview, SBS On Demand, 7plus, 9Now,
+    # 10, TVNZ+) and ViX in Spanish-speaking Latin America.
+    # Not pinned on purpose: Rakuten Viki, Plex, hayu, Rakuten TV, Hoopla,
+    # PBS, MGM+, Fandango at Home, Xumo Play, Mercado Play, ADN and the
+    # Turkish services: niche, rental-only or outside our regions. They still
+    # appear wherever MOTN ranks them in a country's top 8.
+    "PL": {"skyshowtime", "canalplus", "playerpl", "polsatboxgo", "tvpvod"},
     "BR": {"plutotv", "globoplay"},
     "PT": {"globoplay"},
-    "FR": {"plutotv", "canalplus", "arte"},
-    "DE": {"rtl", "joyn", "zdf", "arte", "magentatv"},
+    "FR": {"plutotv", "canalplus", "arte", "francetv", "tfoneplus", "m6plus"},
+    "DE": {"rtl", "joyn", "zdf", "arte", "magentatv", "ard"},
     "AT": {"joyn", "canalplus"},
     "CH": {"joyn", "canalplus"},
-    "ES": {"movistarplus"},
+    "ES": {"movistarplus", "rtveplay", "atresplayer"},
     "GB": {"all4", "channel5"},
-    "AU": {"binge"},
-    "NZ": {"neon"},
+    "CA": {"cbcgem", "icitoutv"},
+    "AU": {"binge", "abciview", "sbsondemand", "sevenplus", "ninenow", "ten"},
+    "NZ": {"neon", "tvnzplus"},
+    "MX": {"vix"},
+    "AR": {"vix"},
+    "CO": {"vix"},
     "AE": {"osnplus"},
     # Full deep-dive audit done Sept 3, 2026, across every supported region
     # (not just the ones a tester happened to flag first) — for fairness,
@@ -1411,17 +1424,24 @@ async def get_platforms(region: str = "US"):
                 insert_at += 1
                 already_included.add(s.get("id"))
 
-    platforms = []
-    for s in services:
+    def _platform_entry(s):
         images = s.get("imageSet", {})
-        platforms.append({
+        return {
             "id": s.get("id"),
             "label": s.get("name"),
             "logo_url": images.get("darkThemeImage") or images.get("whiteImage"),
             "has_top10": s.get("id") in TOP10_SERVICES,
-        })
+        }
 
-    response = {"platforms": platforms}
+    platforms = [_platform_entry(s) for s in services]
+    # Every other service MOTN lists for this country (b1.20), in MOTN's own
+    # popularity order. The page keeps them behind a "See other available
+    # platforms" button, so the main list stays short but nothing is hidden
+    # for good. Comes from the same /countries response: no extra MOTN call.
+    shown_ids = {s.get("id") for s in services}
+    more_platforms = [_platform_entry(s) for s in all_services if s.get("id") not in shown_ids]
+
+    response = {"platforms": platforms, "more_platforms": more_platforms}
     # Long TTL — a country's set of top streaming services barely ever
     # changes, so this can be cached for a very long time.
     cache_set(cache_key, response, ttl_seconds=86400)
